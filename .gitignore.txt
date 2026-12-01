@@ -1,3 +1,0 @@
-chrome_profile/
-*.json
-_pycache_/
