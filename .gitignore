@@ -9,3 +9,5 @@ chrome_profile/
 
 *.exe
 *.out
+
+mock_tickets.json

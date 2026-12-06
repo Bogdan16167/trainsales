@@ -17,32 +17,11 @@ func main() {
 	w := worker.NewWorker(5 * time.Second)
 	r := []worker.Request{
 		{
-			Direction:      "Moscow - Saint Petersburg",
-			Date:           "2024-07-01",
-			From:           "Moscow",
-			NumberOfPeople: 2,
 			ID:             1,
-		},
-		{
-			Direction:      "Saint Petersburg - Moscow",
-			Date:           "2024-07-02",
-			From:           "Saint Petersburg",
-			NumberOfPeople: 1,
-			ID:             2,
-		},
-		{
-			Direction:      "Moscow - Kazan",
-			Date:           "2024-07-03",
-			From:           "Moscow",
-			NumberOfPeople: 3,
-			ID:             3,
-		},
-		{
-			Direction:      "Kazan - Moscow",
-			Date:           "2024-07-04",
-			From:           "Kazan",
+			From:           "Москва",
+			To:             "Санкт-Петербург",
+			Date:           "2026-12-22",
 			NumberOfPeople: 2,
-			ID:             4,
 		},
 	}
 
