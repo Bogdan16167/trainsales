@@ -2,6 +2,7 @@ package main
 
 import (
 	"Trainsales/internal/api"
+	"Trainsales/internal/notify"
 	"Trainsales/internal/storage"
 	"Trainsales/internal/worker"
 	"context"
@@ -13,17 +14,28 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/joho/godotenv"
 )
 
 func main() {
+	_ = godotenv.Load()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	onFound := func(req worker.Request, tickets []worker.FoundTicket) {
-		log.Printf("[Чат %d] Найдены билеты по заявке #%d:", req.ChatID, req.ID)
-		for _, t := range tickets {
-			log.Printf("  Поезд %s (%s -> %s), класс %s, мест: %d, цена: %.2f %s",
-				t.TrainNumber, t.DepartureMsk, t.ArrivalMsk, t.Class, t.Seats, t.Price, t.Currency)
+	var onFound worker.OnFoundFunc
+	if token := os.Getenv("TELEGRAM_BOT_TOKEN"); token != "" {
+		tg := notify.NewTelegram(token)
+		onFound = tg.Notify
+		log.Println("Уведомления: Telegram Bot API")
+	} else {
+		log.Println("TELEGRAM_BOT_TOKEN не задан — уведомления будут выводиться только в консоль")
+		onFound = func(req worker.Request, tickets []worker.FoundTicket) {
+			log.Printf("[Чат %d] Найдены билеты по заявке #%d:", req.ChatID, req.ID)
+			for _, t := range tickets {
+				log.Printf("  Поезд %s (%s -> %s), класс %s, мест: %d, цена: %.2f %s",
+					t.TrainNumber, t.DepartureMsk, t.ArrivalMsk, t.Class, t.Seats, t.Price, t.Currency)
+			}
 		}
 	}
 
