@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -10,18 +11,28 @@ import (
 	"time"
 )
 
+type OnFoundFunc func(req Request, tickets []FoundTicket)
+
 type Worker struct {
-	interval time.Duration
+	interval  time.Duration
+	parserURL string
+	client    *http.Client
+	onFound   OnFoundFunc
+
+	mu       sync.RWMutex
+	nextID   int
 	requests []Request
-	addCh    chan Request
 }
 
 type Request struct {
-	To             string
-	Date           string
-	From           string
-	NumberOfPeople int
-	ID             int
+	ID             int     `json:"id"`
+	ChatID         int64   `json:"chat_id"`
+	From           string  `json:"from"`
+	To             string  `json:"to"`
+	Date           string  `json:"date"`
+	NumberOfPeople int     `json:"number_of_people"`
+	Class          string  `json:"class,omitempty"`     // "" = любой класс
+	MaxPrice       float64 `json:"max_price,omitempty"` // 0 = без лимита
 }
 
 type APIResponse struct {
@@ -46,32 +57,74 @@ type TicketClass struct {
 	} `json:"price"`
 }
 
-func NewWorker(interval time.Duration) *Worker {
+type FoundTicket struct {
+	TrainNumber  string  `json:"train_number"`
+	DepartureMsk string  `json:"departure_msk"`
+	ArrivalMsk   string  `json:"arrival_msk"`
+	FromStation  string  `json:"from_station"`
+	ToStation    string  `json:"to_station"`
+	Class        string  `json:"class"`
+	Seats        int     `json:"seats"`
+	Price        float64 `json:"price"`
+	Currency     string  `json:"currency"`
+}
+
+func NewWorker(interval time.Duration, parserURL string, onFound OnFoundFunc) *Worker {
 	return &Worker{
-		interval: interval,
-		requests: make([]Request, 0),
-		addCh:    make(chan Request),
+		interval:  interval,
+		parserURL: parserURL,
+		client:    &http.Client{Timeout: 90 * time.Second},
+		onFound:   onFound,
+		nextID:    1,
+		requests:  make([]Request, 0),
 	}
 }
 
-func (w *Worker) AddRequest(req Request) {
-	w.addCh <- req
+func (w *Worker) AddRequest(req Request) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if req.ID == 0 {
+		req.ID = w.nextID
+		w.nextID++
+	} else if req.ID >= w.nextID {
+		w.nextID = req.ID + 1
+	}
+
+	w.requests = append(w.requests, req)
+	log.Printf("[Заявка %d] Добавлена: %s -> %s на %s (%d чел.)",
+		req.ID, req.From, req.To, req.Date, req.NumberOfPeople)
+	return req.ID
 }
 
-func (w *Worker) RemoveRequest(id int) {
+func (w *Worker) RemoveRequest(id int) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	for i, req := range w.requests {
 		if req.ID == id {
 			w.requests = append(w.requests[:i], w.requests[i+1:]...)
-			return
+			return true
 		}
 	}
+	return false
+}
+
+func (w *Worker) GetUserRequests(chatID int64) []Request {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var result []Request
+	for _, req := range w.requests {
+		if req.ChatID == chatID {
+			result = append(result, req)
+		}
+	}
+	return result
 }
 
 func (w *Worker) Run(ctx context.Context) {
-	var mu sync.Mutex
-	var wg sync.WaitGroup
 	ticker := time.NewTicker(w.interval)
-	removeList := []Request{}
 	defer ticker.Stop()
 
 	log.Println("Воркер запущен. Интервал:", w.interval)
@@ -79,79 +132,110 @@ func (w *Worker) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			//Ctrl+C
 			log.Println("Получен сигнал остановки, выключаю воркер...")
 			return
 		case <-ticker.C:
-			// Срабатывает каждый раз, когда проходит interval
-			if len(w.requests) == 0 {
-				log.Println("Нет запросов для проверки.")
-				continue
-			}
-			for _, req := range w.requests {
-				wg.Add(1)
-				go func(req Request) {
-					defer wg.Done()
-					log.Printf("Проверяю: %s на %s (%d чел.)", req.To, req.Date, req.NumberOfPeople)
-					if checkTicket(req) {
-						log.Printf("Билеты найдены! %s на %s (%d чел.)", req.To, req.Date, req.NumberOfPeople)
-						mu.Lock()
-						removeList = append(removeList, req)
-						mu.Unlock()
-					}
-				}(req)
-			}
-			wg.Wait()
-			for _, req := range removeList {
-				log.Printf("Удаляю запрос: %s на %s (%d чел.)", req.To, req.Date, req.NumberOfPeople)
-				w.RemoveRequest(req.ID)
-			}
-			removeList = []Request{}
-		case newreq := <-w.addCh:
-			log.Printf("Добавлен новый запрос: %s на %s (%d чел.)", newreq.To, newreq.Date, newreq.NumberOfPeople)
-			w.requests = append(w.requests, newreq)
+			w.checkAll(ctx)
 		}
 	}
 }
 
-func checkTicket(req Request) bool {
+func (w *Worker) checkAll(ctx context.Context) {
+	w.mu.RLock()
+	if len(w.requests) == 0 {
+		w.mu.RUnlock()
+		log.Println("Нет запросов для проверки.")
+		return
+	}
+	snapshot := make([]Request, len(w.requests))
+	copy(snapshot, w.requests)
+	w.mu.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, req := range snapshot {
+		wg.Add(1)
+		go func(req Request) {
+			defer wg.Done()
+
+			log.Printf("[Заявка %d] Проверяю: %s -> %s на %s (%d чел.)",
+				req.ID, req.From, req.To, req.Date, req.NumberOfPeople)
+
+			tickets := w.checkTicket(ctx, req)
+			if len(tickets) == 0 {
+				return
+			}
+
+			if w.RemoveRequest(req.ID) {
+				log.Printf("[Заявка %d] Найдено вариантов: %d, заявка закрыта.", req.ID, len(tickets))
+				if w.onFound != nil {
+					w.onFound(req, tickets)
+				}
+			}
+		}(req)
+	}
+	wg.Wait()
+}
+
+func (w *Worker) checkTicket(ctx context.Context, req Request) []FoundTicket {
 	params := url.Values{}
 	params.Add("from_city", req.From)
 	params.Add("to_city", req.To)
 	params.Add("date", req.Date)
 
-	fullURL := "http://127.0.0.1:8000/tickets?" + params.Encode()
+	fullURL := w.parserURL + "/tickets?" + params.Encode()
 
-	client := &http.Client{Timeout: 90 * time.Second}
-	resp, err := client.Get(fullURL)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
-		log.Printf("[Заявка %d] Ошибка запроса к парсеру: %v", req.ID, err)
-		return false
+		log.Printf("[Заявка %d] Ошибка сборки запроса: %v", req.ID, err)
+		return nil
+	}
+
+	resp, err := w.client.Do(httpReq)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Printf("[Заявка %d] Ошибка запроса к парсеру: %v", req.ID, err)
+		}
+		return nil
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		log.Printf("[Заявка %d] Парсер вернул статус %d", req.ID, resp.StatusCode)
-		return false
+		return nil
 	}
 
 	var data APIResponse
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		log.Printf("[Заявка %d] Ошибка разбора JSON: %v", req.ID, err)
-		return false
+		return nil
 	}
 
+	var found []FoundTicket
 	for _, train := range data.Trains {
 		for className, info := range train.Tickets {
-			if info.Seats >= req.NumberOfPeople {
-				log.Printf(
-					"[Заявка %d] Найдены билеты! Поезд %s (%s), класс %s, мест: %d, цена: %.2f %s",
-					req.ID, train.Number, train.DepartureMsk, className, info.Seats, info.Price.Value, info.Price.Currency,
-				)
-				return true
+			if info.Seats < req.NumberOfPeople {
+				continue
 			}
+			if req.Class != "" && className != req.Class {
+				continue
+			}
+			if req.MaxPrice > 0 && info.Price.Value > req.MaxPrice {
+				continue
+			}
+
+			found = append(found, FoundTicket{
+				TrainNumber:  train.Number,
+				DepartureMsk: train.DepartureMsk,
+				ArrivalMsk:   train.ArrivalMsk,
+				FromStation:  train.FromStation,
+				ToStation:    train.ToStation,
+				Class:        className,
+				Seats:        info.Seats,
+				Price:        info.Price.Value,
+				Currency:     info.Price.Currency,
+			})
 		}
 	}
 
-	return false
+	return found
 }

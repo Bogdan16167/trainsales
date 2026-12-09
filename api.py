@@ -7,7 +7,7 @@ from parser import get_yandex_tickets
 app = FastAPI()
 lock = threading.Lock()
 
-USE_MOCK = True
+USE_MOCK = False
 MOCK_FILE = Path(__file__).parent / "mock_tickets.json"
 
 
