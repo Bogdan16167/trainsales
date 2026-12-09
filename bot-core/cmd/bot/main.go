@@ -1,14 +1,18 @@
 package main
 
 import (
+	"Trainsales/internal/api"
+	"Trainsales/internal/storage"
+	"Trainsales/internal/worker"
 	"context"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
-
-	"Trainsales/internal/worker"
 )
 
 func main() {
@@ -23,21 +27,38 @@ func main() {
 		}
 	}
 
-	w := worker.NewWorker(5*time.Second, "http://127.0.0.1:8000", onFound)
-	r := []worker.Request{
-		{
-			ID:             1,
-			From:           "Москва",
-			To:             "Санкт-Петербург",
-			Date:           "2026-12-22",
-			NumberOfPeople: 2,
-		},
+	store, err := storage.NewSQLite("tickets.db")
+	if err != nil {
+		log.Fatalf("Не удалось открыть БД: %v", err)
 	}
+	defer store.Close()
 
-	go w.Run(ctx)
+	w := worker.NewWorker(2*time.Minute, "http://127.0.0.1:8000", store, onFound)
 
-	for _, req := range r {
-		w.AddRequest(req)
-	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.Run(ctx)
+	}()
+
+	srv := api.NewServer(":8080", w)
+	go func() {
+		log.Println("HTTP API запущен на http://127.0.0.1:8080")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("Ошибка HTTP-сервера: %v", err)
+			stop()
+		}
+	}()
+
 	<-ctx.Done()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Ошибка остановки HTTP-сервера: %v", err)
+	}
+
+	wg.Wait()
+	log.Println("Сервис полностью остановлен.")
 }

@@ -13,15 +13,19 @@ import (
 
 type OnFoundFunc func(req Request, tickets []FoundTicket)
 
+type RequestStore interface {
+	Add(req Request) (int, error)
+	Delete(id int) (bool, error)
+	GetAll() ([]Request, error)
+	GetByChatID(chatID int64) ([]Request, error)
+}
+
 type Worker struct {
 	interval  time.Duration
 	parserURL string
 	client    *http.Client
+	store     RequestStore
 	onFound   OnFoundFunc
-
-	mu       sync.RWMutex
-	nextID   int
-	requests []Request
 }
 
 type Request struct {
@@ -69,58 +73,32 @@ type FoundTicket struct {
 	Currency     string  `json:"currency"`
 }
 
-func NewWorker(interval time.Duration, parserURL string, onFound OnFoundFunc) *Worker {
+func NewWorker(interval time.Duration, parserURL string, store RequestStore, onFound OnFoundFunc) *Worker {
 	return &Worker{
 		interval:  interval,
 		parserURL: parserURL,
 		client:    &http.Client{Timeout: 90 * time.Second},
+		store:     store,
 		onFound:   onFound,
-		nextID:    1,
-		requests:  make([]Request, 0),
 	}
 }
 
-func (w *Worker) AddRequest(req Request) int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if req.ID == 0 {
-		req.ID = w.nextID
-		w.nextID++
-	} else if req.ID >= w.nextID {
-		w.nextID = req.ID + 1
+func (w *Worker) AddRequest(req Request) (int, error) {
+	id, err := w.store.Add(req)
+	if err != nil {
+		return 0, err
 	}
-
-	w.requests = append(w.requests, req)
-	log.Printf("[Заявка %d] Добавлена: %s -> %s на %s (%d чел.)",
-		req.ID, req.From, req.To, req.Date, req.NumberOfPeople)
-	return req.ID
+	log.Printf("[Заявка %d] Сохранена в БД: %s -> %s на %s (%d чел.)",
+		id, req.From, req.To, req.Date, req.NumberOfPeople)
+	return id, nil
 }
 
-func (w *Worker) RemoveRequest(id int) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	for i, req := range w.requests {
-		if req.ID == id {
-			w.requests = append(w.requests[:i], w.requests[i+1:]...)
-			return true
-		}
-	}
-	return false
+func (w *Worker) RemoveRequest(id int) (bool, error) {
+	return w.store.Delete(id)
 }
 
-func (w *Worker) GetUserRequests(chatID int64) []Request {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-
-	var result []Request
-	for _, req := range w.requests {
-		if req.ChatID == chatID {
-			result = append(result, req)
-		}
-	}
-	return result
+func (w *Worker) GetUserRequests(chatID int64) ([]Request, error) {
+	return w.store.GetByChatID(chatID)
 }
 
 func (w *Worker) Run(ctx context.Context) {
@@ -141,18 +119,18 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 func (w *Worker) checkAll(ctx context.Context) {
-	w.mu.RLock()
-	if len(w.requests) == 0 {
-		w.mu.RUnlock()
+	requests, err := w.store.GetAll()
+	if err != nil {
+		log.Printf("Ошибка чтения заявок из БД: %v", err)
+		return
+	}
+	if len(requests) == 0 {
 		log.Println("Нет запросов для проверки.")
 		return
 	}
-	snapshot := make([]Request, len(w.requests))
-	copy(snapshot, w.requests)
-	w.mu.RUnlock()
 
 	var wg sync.WaitGroup
-	for _, req := range snapshot {
+	for _, req := range requests {
 		wg.Add(1)
 		go func(req Request) {
 			defer wg.Done()
@@ -165,7 +143,12 @@ func (w *Worker) checkAll(ctx context.Context) {
 				return
 			}
 
-			if w.RemoveRequest(req.ID) {
+			deleted, err := w.store.Delete(req.ID)
+			if err != nil {
+				log.Printf("[Заявка %d] Ошибка удаления из БД: %v", req.ID, err)
+				return
+			}
+			if deleted {
 				log.Printf("[Заявка %d] Найдено вариантов: %d, заявка закрыта.", req.ID, len(tickets))
 				if w.onFound != nil {
 					w.onFound(req, tickets)
