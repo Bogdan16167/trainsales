@@ -9,9 +9,18 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
+
+type InlineKeyboardButton struct {
+	Text string `json:"text"`
+	URL  string `json:"url"`
+}
+type ReplyMarkup struct {
+	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
 
 type TelegramNotifier struct {
 	token  string
@@ -19,10 +28,12 @@ type TelegramNotifier struct {
 }
 
 type sendMessagePayload struct {
-	ChatID    int64  `json:"chat_id"`
-	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode"`
+	ChatID      int64         `json:"chat_id"`
+	Text        string        `json:"text"`
+	ParseMode   string        `json:"parse_mode"`
+	ReplyMarkup *ReplyMarkup  `json:"reply_markup,omitempty"` 
 }
+
 
 func NewTelegram(token string) *TelegramNotifier {
 	return &TelegramNotifier{
@@ -32,10 +43,18 @@ func NewTelegram(token string) *TelegramNotifier {
 }
 
 func (t *TelegramNotifier) Notify(req worker.Request, tickets []worker.FoundTicket) {
+	yandexURL := fmt.Sprintf("https://travel.yandex.ru/trains/%s--%s/?when=%s", 
+		getSlug(req.From), getSlug(req.To), req.Date)
+	
 	payload := sendMessagePayload{
 		ChatID:    req.ChatID,
 		Text:      formatMessage(req, tickets),
 		ParseMode: "HTML",
+		ReplyMarkup: &ReplyMarkup{
+			InlineKeyboard: [][]InlineKeyboardButton{
+				{{Text: "🎫 Купить билет на Яндекс.Путешествия", URL: yandexURL}},
+			},
+		},
 	}
 
 	body, err := json.Marshal(payload)
@@ -93,6 +112,39 @@ func formatMessage(req worker.Request, tickets []worker.FoundTicket) string {
 	}
 
 	return b.String()
+}
+
+func getSlug(city string) string {
+	city = strings.ToLower(strings.TrimSpace(city))
+	replacements := map[string]string{
+		"москва":           "moscow",
+		"moscow":           "moscow",
+		"санкт-петербург":  "saint-petersburg",
+		"спб":              "saint-petersburg",
+		"питер":            "saint-petersburg",
+		"saint petersburg": "saint-petersburg",
+		"казань":           "kazan",
+		"kazan":            "kazan",
+		"нижний новгород":  "nizhny-novgorod",
+		"екатеринбург":     "yekaterinburg",
+		"сочи":             "sochi",
+		"адлер":            "adler",
+		"краснодар":        "krasnodar",
+		"ростов-на-дону":   "rostov-on-don",
+		"самара":           "samara",
+		"воронеж":          "voronezh",
+		"новосибирск":      "novosibirsk",
+		"ярославль":        "yaroslavl",
+		"вологда":          "vologda",
+		"мурманск":         "murmansk",
+		"петрозаводск":     "petrozavodsk",
+		"калининград":      "kaliningrad",
+		"минск":            "minsk",
+	}
+	if slug, ok := replacements[city]; ok {
+		return slug
+	}
+	return url.QueryEscape(city) 
 }
 
 func formatClass(class string) string {
