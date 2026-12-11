@@ -137,6 +137,7 @@ func getSlug(city string) string {
 		"петрозаводск":     "petrozavodsk",
 		"калининград":      "kaliningrad",
 		"минск":            "minsk",
+		"тула":             "tula",
 	}
 	if slug, ok := replacements[city]; ok {
 		return slug

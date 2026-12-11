@@ -27,6 +27,7 @@ CITIES = {
     "петрозаводск": "petrozavodsk",
     "калининград": "kaliningrad",
     "минск": "minsk",
+    "тула": "tula"
 }
 
 
