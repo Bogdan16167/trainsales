@@ -2,6 +2,7 @@ package main
 
 import (
 	"Trainsales/internal/api"
+	"Trainsales/internal/bot"
 	"Trainsales/internal/config"
 	"Trainsales/internal/notify"
 	"Trainsales/internal/storage"
@@ -54,6 +55,21 @@ func main() {
 		defer wg.Done()
 		w.Run(ctx)
 	}()
+
+	if cfg.TelegramToken != "" {
+		tgBot := bot.NewBot(cfg.TelegramToken, w)
+		botDone := make(chan struct{})
+		go func() {
+			<-ctx.Done()
+			close(botDone)
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tgBot.Start(botDone)
+		}()
+	}
 
 	srv := api.NewServer(cfg.HTTPAddr, w)
 	go func() {
