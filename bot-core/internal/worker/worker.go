@@ -7,11 +7,14 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
 
-type OnFoundFunc func(req Request, tickets []FoundTicket)
+var mskZone = time.FixedZone("MSK", 3*60*60)
+
+type OnFoundFunc func(req Request, tickets []FoundTicket) error
 
 type RequestStore interface {
 	Add(req Request) (int, error)
@@ -21,11 +24,12 @@ type RequestStore interface {
 }
 
 type Worker struct {
-	interval  time.Duration
-	parserURL string
-	client    *http.Client
-	store     RequestStore
-	onFound   OnFoundFunc
+	interval       time.Duration
+	parserURL      string
+	maxConcurrency int
+	client         *http.Client
+	store          RequestStore
+	onFound        OnFoundFunc
 }
 
 type Request struct {
@@ -73,13 +77,23 @@ type FoundTicket struct {
 	Currency     string  `json:"currency"`
 }
 
-func NewWorker(interval time.Duration, parserURL string, store RequestStore, onFound OnFoundFunc) *Worker {
+func NewWorker(
+	interval time.Duration,
+	parserURL string,
+	maxConcurrency int,
+	store RequestStore,
+	onFound OnFoundFunc,
+) *Worker {
+	if maxConcurrency <= 0 {
+		maxConcurrency = 1
+	}
 	return &Worker{
-		interval:  interval,
-		parserURL: parserURL,
-		client:    &http.Client{Timeout: 90 * time.Second},
-		store:     store,
-		onFound:   onFound,
+		interval:       interval,
+		parserURL:      parserURL,
+		maxConcurrency: maxConcurrency,
+		client:         &http.Client{Timeout: 180 * time.Second},
+		store:          store,
+		onFound:        onFound,
 	}
 }
 
@@ -129,11 +143,32 @@ func (w *Worker) checkAll(ctx context.Context) {
 		return
 	}
 
+	todayMSK := time.Now().In(mskZone).Format("2006-01-02")
+	sem := make(chan struct{}, w.maxConcurrency)
 	var wg sync.WaitGroup
+
+loop:
 	for _, req := range requests {
+		if req.Date < todayMSK {
+			deleted, err := w.store.Delete(req.ID)
+			if err != nil {
+				log.Printf("[Заявка %d] Ошибка удаления просроченной заявки: %v", req.ID, err)
+			} else if deleted {
+				log.Printf("[Заявка %d] Дата поездки (%s) прошла — заявка удалена из БД.", req.ID, req.Date)
+			}
+			continue
+		}
+
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break loop
+		}
+
 		wg.Add(1)
 		go func(req Request) {
 			defer wg.Done()
+			defer func() { <-sem }()
 
 			log.Printf("[Заявка %d] Проверяю: %s -> %s на %s (%d чел.)",
 				req.ID, req.From, req.To, req.Date, req.NumberOfPeople)
@@ -143,19 +178,25 @@ func (w *Worker) checkAll(ctx context.Context) {
 				return
 			}
 
+			if w.onFound != nil {
+				if err := w.onFound(req, tickets); err != nil {
+					log.Printf("[Заявка %d] Не удалось отправить уведомление (оставляю в БД до следующей проверки): %v", req.ID, err)
+					return
+				}
+			}
+
 			deleted, err := w.store.Delete(req.ID)
 			if err != nil {
 				log.Printf("[Заявка %d] Ошибка удаления из БД: %v", req.ID, err)
 				return
 			}
+
 			if deleted {
 				log.Printf("[Заявка %d] Найдено вариантов: %d, заявка закрыта.", req.ID, len(tickets))
-				if w.onFound != nil {
-					w.onFound(req, tickets)
-				}
 			}
 		}(req)
 	}
+
 	wg.Wait()
 }
 
@@ -199,7 +240,7 @@ func (w *Worker) checkTicket(ctx context.Context, req Request) []FoundTicket {
 			if info.Seats < req.NumberOfPeople {
 				continue
 			}
-			if req.Class != "" && className != req.Class {
+			if req.Class != "" && !strings.EqualFold(className, req.Class) {
 				continue
 			}
 			if req.MaxPrice > 0 && info.Price.Value > req.MaxPrice {

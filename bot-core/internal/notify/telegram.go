@@ -28,12 +28,11 @@ type TelegramNotifier struct {
 }
 
 type sendMessagePayload struct {
-	ChatID      int64         `json:"chat_id"`
-	Text        string        `json:"text"`
-	ParseMode   string        `json:"parse_mode"`
-	ReplyMarkup *ReplyMarkup  `json:"reply_markup,omitempty"` 
+	ChatID      int64        `json:"chat_id"`
+	Text        string       `json:"text"`
+	ParseMode   string       `json:"parse_mode"`
+	ReplyMarkup *ReplyMarkup `json:"reply_markup,omitempty"`
 }
-
 
 func NewTelegram(token string) *TelegramNotifier {
 	return &TelegramNotifier{
@@ -42,10 +41,10 @@ func NewTelegram(token string) *TelegramNotifier {
 	}
 }
 
-func (t *TelegramNotifier) Notify(req worker.Request, tickets []worker.FoundTicket) {
-	yandexURL := fmt.Sprintf("https://travel.yandex.ru/trains/%s--%s/?when=%s", 
+func (t *TelegramNotifier) Notify(req worker.Request, tickets []worker.FoundTicket) error {
+	yandexURL := fmt.Sprintf("https://travel.yandex.ru/trains/%s--%s/?when=%s",
 		getSlug(req.From), getSlug(req.To), req.Date)
-	
+
 	payload := sendMessagePayload{
 		ChatID:    req.ChatID,
 		Text:      formatMessage(req, tickets),
@@ -59,25 +58,23 @@ func (t *TelegramNotifier) Notify(req worker.Request, tickets []worker.FoundTick
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		log.Printf("[Telegram] Ошибка сборки JSON для заявки #%d: %v", req.ID, err)
-		return
+		return fmt.Errorf("сборка JSON для заявки #%d: %w", req.ID, err)
 	}
 
 	endpoint := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", t.token)
 	resp, err := t.client.Post(endpoint, "application/json", bytes.NewReader(body))
 	if err != nil {
-		log.Printf("[Telegram] Ошибка отправки в чат %d (заявка #%d): %v", req.ChatID, req.ID, err)
-		return
+		return fmt.Errorf("отправка в чат %d (заявка #%d): %w", req.ChatID, req.ID, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		log.Printf("[Telegram] API вернул статус %d для чата %d: %s", resp.StatusCode, req.ChatID, string(respBody))
-		return
+		return fmt.Errorf("Telegram API вернул статус %d для чата %d: %s", resp.StatusCode, req.ChatID, string(respBody))
 	}
 
 	log.Printf("[Telegram] Уведомление по заявке #%d отправлено в чат %d", req.ID, req.ChatID)
+	return nil
 }
 
 func formatMessage(req worker.Request, tickets []worker.FoundTicket) string {
@@ -144,7 +141,7 @@ func getSlug(city string) string {
 	if slug, ok := replacements[city]; ok {
 		return slug
 	}
-	return url.QueryEscape(city) 
+	return url.QueryEscape(city)
 }
 
 func formatClass(class string) string {

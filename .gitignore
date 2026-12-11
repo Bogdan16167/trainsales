@@ -9,5 +9,5 @@ chrome_profile/
 
 *.exe
 *.out
-
+.env
 *.db

@@ -6,7 +6,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
+
+var mskZone = time.FixedZone("MSK", 3*60*60)
 
 type Handler struct {
 	worker *worker.Worker
@@ -41,10 +44,26 @@ func (h *Handler) createTrack(w http.ResponseWriter, r *http.Request) {
 	req.From = strings.TrimSpace(req.From)
 	req.To = strings.TrimSpace(req.To)
 	req.Date = strings.TrimSpace(req.Date)
-	req.Class = strings.TrimSpace(req.Class)
+	req.Class = strings.ToLower(strings.TrimSpace(req.Class))
 
 	if req.ChatID == 0 || req.From == "" || req.To == "" || req.Date == "" || req.NumberOfPeople <= 0 {
 		writeError(w, http.StatusBadRequest, "обязательные поля: chat_id, from, to, date, number_of_people (> 0)")
+		return
+	}
+
+	if req.MaxPrice < 0 {
+		writeError(w, http.StatusBadRequest, "max_price не может быть отрицательной")
+		return
+	}
+
+	if _, err := time.Parse("2006-01-02", req.Date); err != nil {
+		writeError(w, http.StatusBadRequest, "date должна быть в формате YYYY-MM-DD")
+		return
+	}
+
+	todayMSK := time.Now().In(mskZone).Format("2006-01-02")
+	if req.Date < todayMSK {
+		writeError(w, http.StatusBadRequest, "нельзя отслеживать дату в прошлом")
 		return
 	}
 

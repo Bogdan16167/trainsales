@@ -2,6 +2,7 @@ package main
 
 import (
 	"Trainsales/internal/api"
+	"Trainsales/internal/config"
 	"Trainsales/internal/notify"
 	"Trainsales/internal/storage"
 	"Trainsales/internal/worker"
@@ -14,38 +15,38 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/joho/godotenv"
 )
 
 func main() {
-	_ = godotenv.Load()
+	cfg := config.Load()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var onFound worker.OnFoundFunc
-	if token := os.Getenv("TELEGRAM_BOT_TOKEN"); token != "" {
-		tg := notify.NewTelegram(token)
+	if cfg.TelegramToken != "" {
+		tg := notify.NewTelegram(cfg.TelegramToken)
 		onFound = tg.Notify
 		log.Println("Уведомления: Telegram Bot API")
 	} else {
 		log.Println("TELEGRAM_BOT_TOKEN не задан — уведомления будут выводиться только в консоль")
-		onFound = func(req worker.Request, tickets []worker.FoundTicket) {
+		onFound = func(req worker.Request, tickets []worker.FoundTicket) error {
 			log.Printf("[Чат %d] Найдены билеты по заявке #%d:", req.ChatID, req.ID)
 			for _, t := range tickets {
 				log.Printf("  Поезд %s (%s -> %s), класс %s, мест: %d, цена: %.2f %s",
 					t.TrainNumber, t.DepartureMsk, t.ArrivalMsk, t.Class, t.Seats, t.Price, t.Currency)
 			}
+			return nil
 		}
 	}
 
-	store, err := storage.NewSQLite("tickets.db")
+	store, err := storage.NewSQLite(cfg.DBPath)
 	if err != nil {
 		log.Fatalf("Не удалось открыть БД: %v", err)
 	}
 	defer store.Close()
 
-	w := worker.NewWorker(2*time.Minute, "http://127.0.0.1:8000", store, onFound)
+	w := worker.NewWorker(cfg.CheckInterval, cfg.ParserURL, cfg.MaxConcurrency, store, onFound)
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -54,9 +55,10 @@ func main() {
 		w.Run(ctx)
 	}()
 
-	srv := api.NewServer(":8080", w)
+	srv := api.NewServer(cfg.HTTPAddr, w)
 	go func() {
-		log.Println("HTTP API запущен на http://127.0.0.1:8080")
+		log.Printf("HTTP API запущен на %s (парсер: %s, потоков: %d)",
+			cfg.HTTPAddr, cfg.ParserURL, cfg.MaxConcurrency)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("Ошибка HTTP-сервера: %v", err)
 			stop()
